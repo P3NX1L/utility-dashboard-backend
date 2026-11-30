@@ -570,65 +570,47 @@ class FieldObservation(BaseModel):
     note: str = Field('', max_length=2000)
 
 
+
+def field_request(request, action, payload=None):
+    # This service also serves an older dashboard with its own database.
+    # The publishable key only identifies the project. The RPC checks the field invite.
+    with verified_client(timeout=20.0) as transport:
+        response = transport.post(
+            'https://uowhdiufxssggeihiece.supabase.co/rest/v1/rpc/field_visit_request',
+            headers={'apikey': 'sb_publishable_9hxTRPQ7adRCtGs5eyIvXg_igbiVZvW'},
+            json={'invite': request.headers['Authorization'].removeprefix('Bearer '),
+                  'action': action, 'payload': payload or {}})
+    if response.is_error:
+        code = response.json().get('code') if 'application/json' in response.headers.get('content-type', '') else None
+        if code in ('P0001', 'P0002', '22P02', '23502'):
+            raise HTTPException(422, 'Check the meter, contributor and unit, then retry.')
+        raise HTTPException(503, 'Meter mapping database is unavailable.')
+    return response.json()
+
+
 @field_router.get('/contributors')
-def field_people(db=Depends(get_db)):
-    return db.table('field_mapping_contributors').select('id,name').order('name').execute().data
+def field_people(request: Request):
+    return field_request(request, 'people')
 
 
 @field_router.post('/contributors')
-def field_add_person(body: FieldContributor, db=Depends(get_db)):
-    name = ' '.join(body.name.split())
-    if not name:
-        raise HTTPException(422, 'Enter a name.')
-    table = db.table('field_mapping_contributors')
-    key = name.casefold()
-    table.upsert({'name': name, 'name_key': key}, on_conflict='name_key', ignore_duplicates=True).execute()
-    return table.select('id,name').eq('name_key', key).single().execute().data
+def field_add_person(body: FieldContributor, request: Request):
+    return field_request(request, 'person', {'name': body.name})
 
 
 @field_router.get('/buildings')
-def field_buildings(db=Depends(get_db)):
-    return db.table('field_mapping_directory').select('*').order('address').execute().data
-
-
-def field_building_row(db, building_id):
-    rows = db.table('field_mapping_buildings').select('*').eq('id', building_id).execute().data
-    if not rows:
-        raise HTTPException(404, 'Building not found.')
-    return rows[0]
+def field_buildings(request: Request):
+    return field_request(request, 'buildings')
 
 
 @field_router.get('/buildings/{building_id}')
-def field_building(building_id: int, db=Depends(get_db)):
-    building = field_building_row(db, building_id)
-    meters = {m['number']: m for m in building['meters']}
-    for entry in db.table('field_mapping_latest').select('number,unit,status,note,updated_by,updated_at').eq('building_id', building_id).execute().data:
-        meters[entry['number']] = entry
-    building['meters'] = list(meters.values())
-    return building
+def field_building(building_id: int, request: Request):
+    return field_request(request, 'building', {'building_id': building_id})
 
 
 @field_router.post('/buildings/{building_id}/observations')
-def field_save(building_id: int, body: FieldObservation, db=Depends(get_db)):
-    building = field_building_row(db, building_id)
-    number = body.number.strip().upper()
-    if not number or not number.isascii() or not number.replace('-', '').isalnum():
-        raise HTTPException(422, 'Check the meter number.')
-    if body.status == 'confirmed' and body.unit not in [*building['units'], 'Building / common area']:
-        raise HTTPException(422, 'Select a unit at this building.')
-    if body.status == 'unconfirmed' and not body.note.strip():
-        raise HTTPException(422, 'Enter the reason.')
-    people = db.table('field_mapping_contributors').select('name').eq('id', str(body.contributor_id)).execute().data
-    if not people:
-        raise HTTPException(422, 'Select your name again.')
-    record = dict(request_id=str(body.request_id), contributor_id=str(body.contributor_id), building_id=building_id,
-                  number=number, unit=body.unit if body.status == 'confirmed' else None, status=body.status, note=body.note.strip())
-    table = db.table('field_mapping_observations')
-    table.upsert(record, on_conflict='request_id', ignore_duplicates=True).execute()
-    saved = table.select('*').eq('request_id', record['request_id']).single().execute().data
-    if any(saved[k] != v for k, v in record.items()):
-        raise HTTPException(409, 'This save already has different details.')
-    return {**saved, 'updated_by': people[0]['name']}
+def field_save(building_id: int, body: FieldObservation, request: Request):
+    return field_request(request, 'save', {**body.model_dump(mode='json'), 'building_id': building_id})
 
 
 app.include_router(field_router)
