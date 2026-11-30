@@ -1,3 +1,4 @@
+import hashlib
 import json
 from cryptography.fernet import Fernet, InvalidToken
 import asyncio
@@ -15,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Request
 from playwright.async_api import async_playwright
 from starlette.middleware.cors import CORSMiddleware
 
-from appfolio import ORIGIN, prepare
+from appfolio import ORIGIN, prepare, prepare_sms, checked_sms_send
 
 DESK = "https://1stwesternnotices.xyz"
 SB = os.getenv("SUPABASE_URL", "https://uowhdiufxssggeihiece.supabase.co")
@@ -121,12 +122,21 @@ async def credentials(request, uid, action, data):
         return {"email": email, "password": password}
 
 
+@app.post("/sms/{action}")
 @app.post("/{action}")
 async def action(action: str, request: Request):
     uid = await staff(request)
     if int(request.headers.get("content-length", "0")) > 3000000:
         raise HTTPException(413)
     data = await request.json()
+    sms = request.url.path.startswith("/sms/")
+    if sms:
+        allowed = {"ticket", "exportId", "messageSha256", "channel"}
+        if action == "prepare":
+            allowed.update(("tenant", "address", "message"))
+        if action not in ("prepare", "send") or data.get("channel") != "sms" or set(data) != allowed:
+            raise HTTPException(400, "Invalid text-only SMS request.")
+        action = "sms-" + action
     if action in ("credential-status", "save-credentials"):
         return await credentials(request, uid, action, data)
     if action == "login" and "password" not in data:
@@ -165,6 +175,38 @@ async def action(action: str, request: Request):
             await page.locator('input[autocomplete="one-time-code"],input[name="otp"]').first.press("Enter")
             await page.locator("#global-search-input").wait_for()
             s["state"] = await login_state(page)
+        elif action == "sms-prepare" and s["state"] == "connected":
+            export_id = str(UUID(data["exportId"]))
+            body = data["message"]
+            digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+            if digest != data["messageSha256"]:
+                raise ValueError("The message changed. Review the text again.")
+            page = s["page"]
+            phone = await prepare_sms(page, data["tenant"], data["address"], body)
+            s.update(state="sms-review", export_id=export_id, recipient=phone,
+                     approved=(page.url, data["tenant"], body, digest))
+            return {"ticket": ticket, "channel": "sms", "state": "review", "recipient": phone}
+        elif action == "sms-send" and s["state"] == "sms-review":
+            page = s["page"]
+            profile, tenant, body, digest = s["approved"]
+            if s["export_id"] != data["exportId"] or digest != data["messageSha256"]:
+                raise ValueError("The approved text or notice changed.")
+            button, composer = await checked_sms_send(page, profile, tenant, s["recipient"], body)
+            if not await button.is_enabled():
+                raise ValueError("AppFolio has disabled texting for this recipient.")
+            async with httpx.AsyncClient(timeout=10) as client:
+                claim = await client.post(SB + "/rest/v1/notice_access_sms_attempts",
+                    headers={"apikey": KEY, "Authorization": request.headers["authorization"], "Prefer": "return=minimal"},
+                    json={"export_id": s["export_id"], "message_sha256": digest})
+            if claim.status_code == 409:
+                raise ValueError("An SMS was already attempted. Check the tenant’s AppFolio Texts.")
+            if claim.status_code != 201:
+                raise ValueError("Could not reserve this SMS. No text was submitted.")
+            s["state"] = "sms-sending"
+            await button.click(timeout=10000)
+            await page.wait_for_function("el => el && el.value === ''", arg=await composer.element_handle(), timeout=15000)
+            await close(ticket)
+            return {"channel": "sms", "state": "submitted"}
         elif action == "prepare" and s["state"] == "connected":
             s["export_id"] = str(UUID(data["exportId"]))
             pdf = base64.b64decode(data["pdf"], validate=True)
@@ -207,6 +249,8 @@ async def action(action: str, request: Request):
         ambiguous = s["state"] == "sending"
         await close(ticket)
         message = "Check AppFolio email history before retrying. Submission could not be confirmed." if ambiguous else (str(exc) if type(exc) is ValueError else "AppFolio did not complete this step. Review the tenant profile or sign-in details.")
+        if s["state"] == "sms-sending":
+            message = "Text submission uncertain. Check the tenant’s AppFolio Texts before taking further action."
         raise HTTPException(409, message) from None
     finally:
         s["busy"] = False
