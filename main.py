@@ -540,3 +540,111 @@ app.mount('/static', StaticFiles(directory=STATIC_DIR), name='static')
 @app.get('/', include_in_schema=False)
 def dashboard_page():
     return FileResponse(STATIC_DIR / 'index.html', headers={'Cache-Control': 'no-store'})
+
+from hashlib import sha256
+from hmac import compare_digest
+from fastapi import APIRouter
+from pydantic import BaseModel, Field
+
+
+def require_field_link(request: Request):
+    token = request.headers.get('Authorization', '').removeprefix('Bearer ')
+    digest = sha256(token.encode()).hexdigest()
+    if not compare_digest(digest, '4d8644c45add7e80d45223798c9e09386105b49673543db4ef89ce0764283955'):
+        raise HTTPException(403, 'Open the private meter mapping link.')
+
+
+field_router = APIRouter(prefix='/api/field', dependencies=[Depends(require_field_link)])
+
+
+class FieldContributor(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+
+
+class FieldObservation(BaseModel):
+    request_id: UUID
+    contributor_id: UUID
+    number: str = Field(min_length=1, max_length=40)
+    unit: str | None = Field(None, max_length=150)
+    status: Literal['confirmed', 'unconfirmed']
+    note: str = Field('', max_length=2000)
+
+
+@field_router.get('/contributors')
+def field_people(db=Depends(get_db)):
+    return db.table('field_mapping_contributors').select('id,name').order('name').execute().data
+
+
+@field_router.post('/contributors')
+def field_add_person(body: FieldContributor, db=Depends(get_db)):
+    name = ' '.join(body.name.split())
+    if not name:
+        raise HTTPException(422, 'Enter a name.')
+    table = db.table('field_mapping_contributors')
+    key = name.casefold()
+    table.upsert({'name': name, 'name_key': key}, on_conflict='name_key', ignore_duplicates=True).execute()
+    return table.select('id,name').eq('name_key', key).single().execute().data
+
+
+@field_router.get('/buildings')
+def field_buildings(db=Depends(get_db)):
+    return db.table('field_mapping_directory').select('*').order('address').execute().data
+
+
+def field_building_row(db, building_id):
+    rows = db.table('field_mapping_buildings').select('*').eq('id', building_id).execute().data
+    if not rows:
+        raise HTTPException(404, 'Building not found.')
+    return rows[0]
+
+
+@field_router.get('/buildings/{building_id}')
+def field_building(building_id: int, db=Depends(get_db)):
+    building = field_building_row(db, building_id)
+    meters = {m['number']: m for m in building['meters']}
+    for entry in db.table('field_mapping_latest').select('number,unit,status,note,updated_by,updated_at').eq('building_id', building_id).execute().data:
+        meters[entry['number']] = entry
+    building['meters'] = list(meters.values())
+    return building
+
+
+@field_router.post('/buildings/{building_id}/observations')
+def field_save(building_id: int, body: FieldObservation, db=Depends(get_db)):
+    building = field_building_row(db, building_id)
+    number = body.number.strip().upper()
+    if not number or not number.isascii() or not number.replace('-', '').isalnum():
+        raise HTTPException(422, 'Check the meter number.')
+    if body.status == 'confirmed' and body.unit not in [*building['units'], 'Building / common area']:
+        raise HTTPException(422, 'Select a unit at this building.')
+    if body.status == 'unconfirmed' and not body.note.strip():
+        raise HTTPException(422, 'Enter the reason.')
+    people = db.table('field_mapping_contributors').select('name').eq('id', str(body.contributor_id)).execute().data
+    if not people:
+        raise HTTPException(422, 'Select your name again.')
+    record = dict(request_id=str(body.request_id), contributor_id=str(body.contributor_id), building_id=building_id,
+                  number=number, unit=body.unit if body.status == 'confirmed' else None, status=body.status, note=body.note.strip())
+    table = db.table('field_mapping_observations')
+    table.upsert(record, on_conflict='request_id', ignore_duplicates=True).execute()
+    saved = table.select('*').eq('request_id', record['request_id']).single().execute().data
+    if any(saved[k] != v for k, v in record.items()):
+        raise HTTPException(409, 'This save already has different details.')
+    return {**saved, 'updated_by': people[0]['name']}
+
+
+app.include_router(field_router)
+
+class FieldMappingCors:
+    def __init__(self, app):
+        self.dashboard = app
+        self.field = CORSMiddleware(app, allow_origins=[
+            'https://id-preview--d7d69529-9528-4778-a5ca-ef82f4ec4425.lovable.app',
+            'https://first-western-meter-mapping.lovable.app',
+            'https://preview--d7d69529-9528-4778-a5ca-ef82f4ec4425.lovable.app',
+        ], allow_methods=['GET', 'POST'], allow_headers=['Authorization', 'Content-Type'])
+
+    async def __call__(self, scope, receive, send):
+        handler = self.field if scope.get('path', '').startswith('/api/field/') else self.dashboard
+        await handler(scope, receive, send)
+
+
+app.add_middleware(FieldMappingCors)
