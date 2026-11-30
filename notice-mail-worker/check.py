@@ -26,3 +26,23 @@ async def main():
         else: raise AssertionError("wrong unit accepted")
         await browser.close()
 asyncio.run(main())
+
+import asyncio
+from playwright.async_api import async_playwright
+from appfolio import prepare_sms,checked_sms_send,ORIGIN
+async def test():
+ async with async_playwright() as pw:
+  b=await pw.chromium.launch(); p=await b.new_page()
+  card='<input id=global-search-input><ul role=listbox aria-label="Typeahead menu"><li role=option><a href="/occupancies/1/selected_tenant/2">Alex Example</a><div>100 Example St Unit 2 Chicago, IL</div></li></ul>'
+  sms='<div><span>Mobile</span><a href="tel:3125550100">(312) 555-0100</a><button>Chat</button></div><section><h2>Texts</h2><select><option>Alex Example - Mobile (312) 555-0100</option></select><textarea placeholder="Enter SMS message or type / to use a template"></textarea><button>Send</button></section>'
+  await p.route('**/*',lambda r:r.fulfill(body=sms if 'occupancies' in r.request.url else card,content_type='text/html'))
+  body='Hello,\nWe will be accessing the unit on NOVEMBER 16TH. The 2 Day notice has been sent on email. Thank you'
+  phone=await prepare_sms(p,'Example, Alex','100 Example St Unit 2 Chicago, IL',body)
+  btn,composer=await checked_sms_send(p,p.url,'Example, Alex',phone,body)
+  assert phone=='3125550100' and await btn.count()==1
+  await composer.fill('changed')
+  try: await checked_sms_send(p,p.url,'Example, Alex',phone,body)
+  except ValueError: pass
+  else: raise AssertionError
+  await b.close()
+asyncio.run(test())
