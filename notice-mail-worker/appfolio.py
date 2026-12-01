@@ -1,5 +1,7 @@
 """Browser actions for First Western's staff email composer."""
 import re
+from contextlib import contextmanager
+from playwright.async_api import Error as BrowserError
 from urllib.parse import urlsplit
 
 ORIGIN = "https://firstw.appfolio.com"
@@ -58,26 +60,51 @@ async def open_profile(page, tenant, address):
         raise ValueError("Could not verify tenant profile.")
 
 
+@contextmanager
+def email_step(label):
+    try:
+        yield
+    except BrowserError as exc:
+        raise ValueError(f"AppFolio could not {label} ({type(exc).__name__}).") from None
+
+
 async def prepare(page, tenant, address, subject, body, filename, pdf):
-    await open_profile(page, tenant, address)
-    await page.get_by_role("link", name="email", exact=True).click()
-    recipient = (await page.locator("#email_recipients").input_value()).strip()
+    with email_step("open the selected tenant profile"):
+        await open_profile(page, tenant, address)
+    with email_step("open the envelope next to the tenant email"):
+        email_link = page.get_by_role("link", name="email", exact=True)
+        email_button = page.get_by_role("button", name="email", exact=True)
+        row = page.locator('a[href^="mailto:"]:visible').locator(
+            'xpath=ancestor::*[.//button or .//a[not(starts-with(@href,"mailto:"))]][1]'
+        )
+        envelope = row.locator('button:visible, a:not([href^="mailto:"]):visible')
+        control = envelope if await envelope.count() == 1 else email_link.or_(email_button)
+        await control.click()
+    with email_step("read the email draft recipient"):
+        recipient = (await page.locator("#email_recipients").input_value()).strip()
     if same_person(tenant, "Mo Daher") and words(address) == ["test", "only", "no", "entry", "scheduled"] and recipient.casefold() != "p3nx1lz@gmail.com":
         raise ValueError("The test profile email differs from the expected test recipient.")
     if not re.fullmatch(r"[^\s,;<>@]+@[^\s,;<>@]+\.[^\s,;<>@]+", recipient):
         raise ValueError("AppFolio must show one recipient email.")
-    await page.locator("#email_subject").fill(subject)
-    await page.locator("#email_message").fill(body)
+    with email_step("fill the email subject and message"):
+        await page.locator("#email_subject").fill(subject)
+        await page.locator("#email_message").fill(body)
     def uploaded(response):
         return (response.request.method in ("POST", "PUT")
                 and re.search(r"attach|upload|amazonaws", response.url, re.I)
                 and 200 <= response.status < 300)
-    async with page.expect_response(uploaded, timeout=30000) as pending:
-        await page.locator("#power-attachments-file-upload-button").set_input_files(
-            {"name": filename, "mimeType": "application/pdf", "buffer": pdf}
-        )
-    await (await pending.value).finished()
-    await page.get_by_text(filename, exact=True).first.wait_for()
+    with email_step("attach the notice PDF"):
+        upload = page.locator("#power-attachments-file-upload-button")
+        file = {"name": filename, "mimeType": "application/pdf", "buffer": pdf}
+        async with page.expect_response(uploaded, timeout=30000):
+            if await upload.evaluate("el => el.matches('input[type=file]')"):
+                await upload.set_input_files(file)
+            else:
+                async with page.expect_file_chooser(timeout=10000) as chooser:
+                    await upload.click()
+                await (await chooser.value).set_files(file)
+    with email_step("confirm the attached PDF filename"):
+        await page.get_by_text(filename, exact=True).first.wait_for()
     return recipient
 
 
