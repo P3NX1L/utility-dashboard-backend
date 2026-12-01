@@ -68,6 +68,23 @@ def email_step(label):
         raise ValueError(f"AppFolio could not {label} ({type(exc).__name__}).") from None
 
 
+async def draft_recipient(page):
+    field = page.locator("#email_recipients")
+    await field.wait_for(state="attached")
+    values = await field.evaluate("""el => {
+        if (el.matches('input, textarea')) return [el.value];
+        if (el.matches('select')) return Array.from(el.selectedOptions, o => o.textContent.trim() || o.value);
+        return [el.innerText || ''];
+    }""")
+    if len(values) == 1:
+        value = values[0].strip()
+        address = r"[^\s,;<>@]+@[^\s,;<>@]+\.[^\s,;<>@]+"
+        match = re.fullmatch(rf"(?:([^,;<>@\n]+)\s*<({address})>|({address}))", value)
+        if match:
+            return match.group(2) or match.group(3)
+    raise ValueError("AppFolio's To field did not show one verifiable email address.")
+
+
 async def prepare(page, tenant, address, subject, body, filename, pdf):
     with email_step("open the selected tenant profile"):
         await open_profile(page, tenant, address)
@@ -81,7 +98,7 @@ async def prepare(page, tenant, address, subject, body, filename, pdf):
         control = envelope if await envelope.count() == 1 else email_link.or_(email_button)
         await control.click()
     with email_step("read the email draft recipient"):
-        recipient = (await page.locator("#email_recipients").input_value()).strip()
+        recipient = await draft_recipient(page)
     if same_person(tenant, "Mo Daher") and words(address) == ["test", "only", "no", "entry", "scheduled"] and recipient.casefold() != "p3nx1lz@gmail.com":
         raise ValueError("The test profile email differs from the expected test recipient.")
     if not re.fullmatch(r"[^\s,;<>@]+@[^\s,;<>@]+\.[^\s,;<>@]+", recipient):
