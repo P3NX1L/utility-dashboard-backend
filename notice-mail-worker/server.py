@@ -79,13 +79,18 @@ async def staff(request):
     return uid
 
 
+def verification_field(page):
+    attributes = page.locator('input[autocomplete="one-time-code"]:visible, input[name="otp"]:visible, input[name="code"]:visible, input[name="verification_code"]:visible')
+    labelled = page.get_by_role("textbox", name=re.compile(r"(verification|security|authentication|one.time|confirmation) (code|token)|^enter (the )?code$", re.I))
+    return attributes.or_(labelled).first
+
+
 async def login_state(page):
-    dashboard = '#global-search-input, input[placeholder*="Search AppFolio" i]'
-    otp = 'input[autocomplete="one-time-code"], input[name="otp"], input[name="code"], input[name="verification_code"]'
-    feedback = '#input-error, #kc-feedback-wrapper'
+    dashboard = page.locator('#global-search-input:visible, input[placeholder*="Search AppFolio" i]:visible').first
+    otp = verification_field(page)
+    feedback = page.locator('#input-error:visible, #kc-feedback-wrapper:visible').first
     try:
-        await page.locator(", ".join(f"{selector.strip()}:visible" for selector in
-                           (dashboard + "," + otp + "," + feedback).split(","))).first.wait_for(timeout=45000)
+        await dashboard.or_(otp).or_(feedback).first.wait_for(timeout=45000)
     except Exception:
         # Classify visible login outcomes without logging page text or credentials.
         for pattern, detail in (
@@ -100,9 +105,9 @@ async def login_state(page):
         logging.warning("AppFolio login result not recognized on host=%s", urlsplit(page.url).hostname)
         raise
     host = urlsplit(page.url).hostname
-    if host == "firstw.appfolio.com" and await page.locator(dashboard).first.is_visible():
+    if host == "firstw.appfolio.com" and await dashboard.is_visible():
         return "connected"
-    if host in ("account.appfolio.com", "firstw.appfolio.com") and await page.locator(", ".join(item.strip() + ":visible" for item in otp.split(","))).count():
+    if host in ("account.appfolio.com", "firstw.appfolio.com") and await otp.is_visible():
         return "verification"
     raise ValueError("AppFolio returned a sign-in prompt or error. Check the saved login and verification method.")
 
@@ -204,13 +209,14 @@ async def action(action: str, request: Request):
             await page.locator('input[name="username"]').fill(data["email"])
             await page.locator('input[name="password"]').fill(data["password"])
             stage = "submitting the AppFolio login form"
-            await page.locator('input[name="login"], button[type="submit"], input[type="submit"]').first.click()
+            login_form = page.locator('form').filter(has=page.locator('input[name="password"]:visible'))
+            await login_form.locator('input[name="login"]:visible, button[type="submit"]:visible, input[type="submit"]:visible').first.click()
             stage = "waiting for the dashboard or verification prompt"
             s["state"] = await login_state(page)
         elif action == "verify" and s["state"] == "verification":
             page = s["page"]
-            await page.locator('input[autocomplete="one-time-code"]:visible,input[name="otp"]:visible,input[name="code"]:visible,input[name="verification_code"]:visible').first.fill(data["code"])
-            await page.locator('input[autocomplete="one-time-code"]:visible,input[name="otp"]:visible,input[name="code"]:visible,input[name="verification_code"]:visible').first.press("Enter")
+            await verification_field(page).fill(data["code"])
+            await verification_field(page).press("Enter")
             stage = "checking the verification result"
             s["state"] = await login_state(page)
         elif action == "sms-prepare" and s["state"] == "connected":
