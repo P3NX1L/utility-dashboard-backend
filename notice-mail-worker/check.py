@@ -1,6 +1,6 @@
 import asyncio
 from playwright.async_api import async_playwright
-from appfolio import ORIGIN, prepare
+from appfolio import ORIGIN, prepare, draft_recipient
 async def main():
     async with async_playwright() as pw:
         browser = await pw.chromium.launch()
@@ -24,6 +24,15 @@ async def main():
         try: await prepare(page,args[0],args[1].replace("Unit 2","Unit 3"),*args[2:])
         except ValueError: pass
         else: raise AssertionError("wrong unit accepted")
+        await page.set_content('<div id=email_recipients>Alex Example &lt;test@example.invalid&gt;</div>')
+        assert await draft_recipient(page) == "test@example.invalid"
+        await page.set_content('<select id=email_recipients multiple><option selected>a@example.invalid</option><option selected>b@example.invalid</option></select>')
+        try:
+            await draft_recipient(page)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("multiple recipients accepted")
         await browser.close()
 asyncio.run(main())
 
