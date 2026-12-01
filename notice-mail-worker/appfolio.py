@@ -26,7 +26,14 @@ def same_address(actual, expected):
 
 
 async def open_profile(page, tenant, address):
-    await page.goto(ORIGIN)
+    if same_person(tenant, "Mo Daher") and words(address) == ["test", "only", "no", "entry", "scheduled"]:
+        target = ORIGIN + "/occupancies/6164/selected_tenant/10051"
+        await page.goto(target, wait_until="domcontentloaded")
+        if page.url.rstrip("/") != target:
+            raise ValueError("Could not verify the Mo Daher test profile.")
+        await page.get_by_text("Mo Daher", exact=True).first.wait_for()
+        return
+    await page.goto(ORIGIN, wait_until="domcontentloaded")
     search = page.locator("#global-search-input")
     name_parts = tenant.split(",", 1)
     query = " ".join(part.strip() for part in reversed(name_parts))
@@ -55,6 +62,8 @@ async def prepare(page, tenant, address, subject, body, filename, pdf):
     await open_profile(page, tenant, address)
     await page.get_by_role("link", name="email", exact=True).click()
     recipient = (await page.locator("#email_recipients").input_value()).strip()
+    if same_person(tenant, "Mo Daher") and words(address) == ["test", "only", "no", "entry", "scheduled"] and recipient.casefold() != "p3nx1lz@gmail.com":
+        raise ValueError("The test profile email differs from the expected test recipient.")
     if not re.fullmatch(r"[^\s,;<>@]+@[^\s,;<>@]+\.[^\s,;<>@]+", recipient):
         raise ValueError("AppFolio must show one recipient email.")
     await page.locator("#email_subject").fill(subject)
@@ -99,6 +108,8 @@ async def prepare_sms(page, tenant, address, body):
         "xpath=ancestor::*[.//a[starts-with(@href,'tel:')] and (.//button or .//a[not(starts-with(@href,'tel:'))])][1]"
     )
     phone = mobile_number(await row.locator('a[href^="tel:"]').inner_text())
+    if urlsplit(profile).path.rstrip("/") == "/occupancies/6164/selected_tenant/10051" and phone != "7656949767":
+        raise ValueError("The test profile mobile differs from the expected test recipient.")
     await row.locator('button:visible, a:not([href^="tel:"]):visible').click(timeout=10000)
     panel, composer = await sms_controls(page, tenant, phone)
     if page.url.split("#")[0] != profile.split("#")[0]:
