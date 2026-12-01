@@ -19,7 +19,7 @@ from playwright.async_api import async_playwright
 from starlette.requests import ClientDisconnect
 from starlette.middleware.cors import CORSMiddleware
 
-from appfolio import ORIGIN, prepare, prepare_sms, checked_sms_send
+from appfolio import ORIGIN, draft_recipient, prepare, prepare_sms, checked_sms_send
 
 DESK = "https://1stwesternnotices.xyz"
 DESK_ORIGINS = {DESK, "https://www.1stwesternnotices.xyz"}
@@ -278,7 +278,7 @@ async def action(action: str, request: Request):
             s["state"] = "review"
         elif action == "send" and s["state"] == "review":
             page = s["page"]
-            if (await page.locator("#email_recipients").input_value()).strip() != s["recipient"]:
+            if await draft_recipient(page) != s["recipient"]:
                 raise ValueError("AppFolio recipient changed.")
             profile, subject, body, filename = s["approved"]
             if (page.url != profile
