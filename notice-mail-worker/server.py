@@ -21,6 +21,7 @@ from starlette.middleware.cors import CORSMiddleware
 from appfolio import ORIGIN, prepare, prepare_sms, checked_sms_send
 
 DESK = "https://1stwesternnotices.xyz"
+DESK_ORIGINS = {DESK, "https://www.1stwesternnotices.xyz"}
 SB = os.getenv("SUPABASE_URL", "https://uowhdiufxssggeihiece.supabase.co")
 KEY = os.getenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_9hxTRPQ7adRCtGs5eyIvXg_igbiVZvW")
 sessions = {}
@@ -53,7 +54,7 @@ async def life(app):
 
 
 app = FastAPI(lifespan=life, docs_url=None, redoc_url=None)
-app.add_middleware(CORSMiddleware, allow_origins=[DESK], allow_methods=["POST"], allow_headers=["Authorization", "Content-Type"])
+app.add_middleware(CORSMiddleware, allow_origins=sorted(DESK_ORIGINS), allow_methods=["POST"], allow_headers=["*"])
 
 
 @app.get("/health")
@@ -62,7 +63,7 @@ def health():
 
 
 async def staff(request):
-    if request.headers.get("origin") != DESK:
+    if request.headers.get("origin") not in DESK_ORIGINS:
         raise HTTPException(403)
     headers = {"apikey": KEY, "Authorization": request.headers.get("authorization", "")}
     async with httpx.AsyncClient(timeout=10) as client:
@@ -78,12 +79,23 @@ async def staff(request):
 
 
 async def login_state(page):
-    await page.wait_for_selector('#global-search-input, input[autocomplete="one-time-code"], input[name="otp"], #kc-feedback-wrapper, #input-error', timeout=25000)
-    if urlsplit(page.url).hostname == "firstw.appfolio.com" and await page.locator("#global-search-input").is_visible():
+    dashboard = '#global-search-input, input[placeholder*="Search AppFolio" i]'
+    otp = 'input[autocomplete="one-time-code"], input[name="otp"], input[name="code"], input[name="verification_code"]'
+    feedback = '#input-error, #kc-feedback-wrapper'
+    try:
+        await page.locator(", ".join(f"{selector.strip()}:visible" for selector in
+                           (dashboard + "," + otp + "," + feedback).split(","))).first.wait_for(timeout=45000)
+    except Exception:
+        logging.warning("AppFolio login result not recognized on host=%s", urlsplit(page.url).hostname)
+        raise
+    host = urlsplit(page.url).hostname
+    if host == "firstw.appfolio.com" and await page.locator(dashboard).first.is_visible():
         return "connected"
-    if urlsplit(page.url).hostname == "account.appfolio.com" and await page.locator('input[autocomplete="one-time-code"],input[name="otp"]').first.is_visible():
+    if host in ("account.appfolio.com", "firstw.appfolio.com") and await page.locator(", ".join(item.strip() + ":visible" for item in otp.split(","))).count():
         return "verification"
-    raise ValueError("AppFolio could not complete sign-in.")
+    raise ValueError("AppFolio returned a sign-in prompt or error. Check the saved login and verification method.")
+
+
 
 
 async def credentials(request, uid, action, data):
@@ -186,8 +198,8 @@ async def action(action: str, request: Request):
             s["state"] = await login_state(page)
         elif action == "verify" and s["state"] == "verification":
             page = s["page"]
-            await page.locator('input[autocomplete="one-time-code"],input[name="otp"]').first.fill(data["code"])
-            await page.locator('input[autocomplete="one-time-code"],input[name="otp"]').first.press("Enter")
+            await page.locator('input[autocomplete="one-time-code"]:visible,input[name="otp"]:visible,input[name="code"]:visible,input[name="verification_code"]:visible').first.fill(data["code"])
+            await page.locator('input[autocomplete="one-time-code"]:visible,input[name="otp"]:visible,input[name="code"]:visible,input[name="verification_code"]:visible').first.press("Enter")
             stage = "checking the verification result"
             s["state"] = await login_state(page)
         elif action == "sms-prepare" and s["state"] == "connected":
