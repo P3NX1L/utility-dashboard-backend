@@ -85,12 +85,16 @@ def verification_field(page):
     return attributes.or_(labelled).first
 
 
-async def login_state(page):
+async def login_state(page, *, after_code=False):
     dashboard = page.locator('#global-search-input:visible, input[placeholder*="Search AppFolio" i]:visible').first
     otp = verification_field(page)
     feedback = page.locator('#input-error:visible, #kc-feedback-wrapper:visible').first
+    request_code = page.get_by_role("button", name="Send Verification Code", exact=True)
+    outcome = dashboard.or_(feedback)
+    if not after_code:
+        outcome = outcome.or_(otp).or_(request_code)
     try:
-        await dashboard.or_(otp).or_(feedback).first.wait_for(timeout=45000)
+        await outcome.first.wait_for(timeout=45000)
     except Exception:
         # Classify visible login outcomes without logging page text or credentials.
         for pattern, detail in (
@@ -107,7 +111,16 @@ async def login_state(page):
     host = urlsplit(page.url).hostname
     if host == "firstw.appfolio.com" and await dashboard.is_visible():
         return "connected"
-    if host in ("account.appfolio.com", "firstw.appfolio.com") and await otp.is_visible():
+    if not after_code and host == "account.appfolio.com" and await request_code.is_visible():
+        sms = page.get_by_role("radio", name=re.compile(r"^Receive code via SMS", re.I))
+        await sms.check(timeout=5000)
+        await request_code.click()
+        await otp.wait_for(timeout=20000)
+        if urlsplit(page.url).hostname != "account.appfolio.com":
+            raise ValueError("Could not verify the AppFolio code-entry page.")
+        logging.info("AppFolio verification code entry ready")
+        return "verification"
+    if not after_code and host in ("account.appfolio.com", "firstw.appfolio.com") and await otp.is_visible():
         return "verification"
     raise ValueError("AppFolio returned a sign-in prompt or error. Check the saved login and verification method.")
 
@@ -215,10 +228,12 @@ async def action(action: str, request: Request):
             s["state"] = await login_state(page)
         elif action == "verify" and s["state"] == "verification":
             page = s["page"]
+            if urlsplit(page.url).hostname not in ("account.appfolio.com", "firstw.appfolio.com"):
+                raise ValueError("AppFolio verification page changed.")
             await verification_field(page).fill(data["code"])
-            await verification_field(page).press("Enter")
+            await page.get_by_role("button", name="Log in", exact=True).click()
             stage = "checking the verification result"
-            s["state"] = await login_state(page)
+            s["state"] = await login_state(page, after_code=True)
         elif action == "sms-prepare" and s["state"] == "connected":
             export_id = str(UUID(data["exportId"]))
             body = data["message"]
