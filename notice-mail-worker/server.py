@@ -1,3 +1,4 @@
+import logging
 import hashlib
 import json
 from cryptography.fernet import Fernet, InvalidToken
@@ -14,6 +15,7 @@ from uuid import UUID
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from playwright.async_api import async_playwright
+from starlette.requests import ClientDisconnect
 from starlette.middleware.cors import CORSMiddleware
 
 from appfolio import ORIGIN, prepare, prepare_sms, checked_sms_send
@@ -128,7 +130,15 @@ async def action(action: str, request: Request):
     uid = await staff(request)
     if int(request.headers.get("content-length", "0")) > 3000000:
         raise HTTPException(413)
-    data = await request.json()
+    try:
+        data = await request.json()
+    except ClientDisconnect:
+        logging.warning("Notice Desk request disconnected before body was received")
+        raise HTTPException(400, "Connection closed before the request arrived.") from None
+    except (ValueError, UnicodeError):
+        raise HTTPException(400, "Expected a JSON request.") from None
+    if not isinstance(data, dict):
+        raise HTTPException(400, "Expected a JSON object.")
     sms = request.url.path.startswith("/sms/")
     if sms:
         allowed = {"ticket", "exportId", "messageSha256", "channel"}
@@ -152,6 +162,7 @@ async def action(action: str, request: Request):
         raise HTTPException(409, "Email session expired. Start again.")
     if s["busy"]:
         raise HTTPException(409, "Another action is in progress.")
+    stage = "processing the requested action"
     s["busy"] = True
     try:
         if action == "cancel":
@@ -162,18 +173,22 @@ async def action(action: str, request: Request):
             s["context"] = ctx
             page = await ctx.new_page()
             s["page"] = page
-            await page.goto(ORIGIN)
+            stage = "opening the AppFolio sign-in page"
+            await page.goto(ORIGIN, wait_until="domcontentloaded")
             if urlsplit(page.url).hostname != "account.appfolio.com":
                 raise ValueError("AppFolio sign-in page unavailable.")
+            stage = "finding the AppFolio login fields"
             await page.locator('input[name="username"]').fill(data["email"])
             await page.locator('input[name="password"]').fill(data["password"])
-            await page.locator('input[name="login"]').click()
+            stage = "submitting the AppFolio login form"
+            await page.locator('input[name="login"], button[type="submit"], input[type="submit"]').first.click()
+            stage = "waiting for the dashboard or verification prompt"
             s["state"] = await login_state(page)
         elif action == "verify" and s["state"] == "verification":
             page = s["page"]
             await page.locator('input[autocomplete="one-time-code"],input[name="otp"]').first.fill(data["code"])
             await page.locator('input[autocomplete="one-time-code"],input[name="otp"]').first.press("Enter")
-            await page.locator("#global-search-input").wait_for()
+            stage = "checking the verification result"
             s["state"] = await login_state(page)
         elif action == "sms-prepare" and s["state"] == "connected":
             export_id = str(UUID(data["exportId"]))
@@ -182,6 +197,7 @@ async def action(action: str, request: Request):
             if digest != data["messageSha256"]:
                 raise ValueError("The message changed. Review the text again.")
             page = s["page"]
+            stage = "preparing the tenant text conversation"
             phone = await prepare_sms(page, data["tenant"], data["address"], body)
             s.update(state="sms-review", export_id=export_id, recipient=phone,
                      approved=(page.url, data["tenant"], body, digest))
@@ -212,6 +228,7 @@ async def action(action: str, request: Request):
             pdf = base64.b64decode(data["pdf"], validate=True)
             if not pdf.startswith(b"%PDF-") or not data["filename"].lower().endswith(".pdf"):
                 raise ValueError("Expected one access notice PDF.")
+            stage = "preparing the tenant email and PDF attachment"
             s["recipient"] = await prepare(s["page"], data["tenant"], data["address"], data["subject"], data["body"], data["filename"], pdf)
             s["approved"] = (s["page"].url, data["subject"], data["body"], data["filename"])
             s["state"] = "review"
@@ -246,9 +263,10 @@ async def action(action: str, request: Request):
             raise ValueError("Start a new email session.")
         return {"ticket": ticket, "state": s["state"], "recipient": s.get("recipient")}
     except Exception as exc:
+        logging.warning("AppFolio worker failure action=%s stage=%s exception=%s", action if action in ("login","verify","prepare","send","sms-prepare","sms-send") else "other", stage, type(exc).__name__)
         ambiguous = s["state"] == "sending"
         await close(ticket)
-        message = "Check AppFolio email history before retrying. Submission could not be confirmed." if ambiguous else (str(exc) if type(exc) is ValueError else "AppFolio did not complete this step. Review the tenant profile or sign-in details.")
+        message = "Check AppFolio email history before retrying. Submission could not be confirmed." if ambiguous else (str(exc) if type(exc) is ValueError else f"AppFolio stopped while {stage} ({type(exc).__name__}).")
         if s["state"] == "sms-sending":
             message = "Text submission uncertain. Check the tenant’s AppFolio Texts before taking further action."
         raise HTTPException(409, message) from None
