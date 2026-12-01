@@ -1,3 +1,4 @@
+import re
 import logging
 import hashlib
 import json
@@ -86,6 +87,16 @@ async def login_state(page):
         await page.locator(", ".join(f"{selector.strip()}:visible" for selector in
                            (dashboard + "," + otp + "," + feedback).split(","))).first.wait_for(timeout=45000)
     except Exception:
+        # Classify visible login outcomes without logging page text or credentials.
+        for pattern, detail in (
+            ("incorrect|invalid (username|password|credentials)", "AppFolio reported invalid sign-in details."),
+            ("choose (a|your) verification method|select (a|your) verification method", "AppFolio is asking you to choose a verification method."),
+            ("approve.{0,35}(sign.in|request)|check your (email|phone)", "AppFolio is waiting for verification on your device or email."),
+            ("verify you are human|captcha", "AppFolio is asking for a human verification check."),
+        ):
+            if await page.get_by_text(re.compile(pattern, re.I)).first.is_visible():
+                logging.warning("AppFolio sign-in outcome: %s", detail)
+                raise ValueError(detail) from None
         logging.warning("AppFolio login result not recognized on host=%s", urlsplit(page.url).hostname)
         raise
     host = urlsplit(page.url).hostname
