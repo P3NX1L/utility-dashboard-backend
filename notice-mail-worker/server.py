@@ -55,7 +55,7 @@ async def life(app):
 
 
 app = FastAPI(lifespan=life, docs_url=None, redoc_url=None)
-app.add_middleware(CORSMiddleware, allow_origins=sorted(DESK_ORIGINS), allow_methods=["POST"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=sorted(DESK_ORIGINS | {"https://1stwesterndashboard.xyz", "https://www.1stwesterndashboard.xyz"}), allow_methods=["GET", "POST"], allow_headers=["*"])
 
 
 @app.get("/health")
@@ -316,3 +316,12 @@ async def action(action: str, request: Request):
         raise HTTPException(409, message) from None
     finally:
         s["busy"] = False
+
+# Utilities renewal routes use their own Supabase staff authorization.
+from renewal_mount import mount_renewals
+renewal_config = {}
+config_path = os.getenv("APPFOLIO_RENEWAL_CONFIG")
+if config_path:
+    with open(config_path, encoding="utf-8") as cfg:
+        renewal_config = json.load(cfg)
+mount_renewals(app, config=renewal_config)
