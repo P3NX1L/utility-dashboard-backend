@@ -33,7 +33,8 @@ def renewal_configured(config):
 
 
 class RenewalBrowser:
-    def __init__(self, config):
+    def __init__(self, config, login=None):
+        self.login_pair = login
         if not renewal_configured(config):
             raise Rejected('Verified AppFolio renewal selectors are not configured.')
         self.config, self.s, self.ls = config, renewal_selectors(config), config['selectors']
@@ -78,8 +79,8 @@ class RenewalBrowser:
         self.page.goto(self.config['loginUrl'], wait_until='domcontentloaded')
         self.trusted()
         ls = self.ls
-        self.page.locator(ls['username']).fill(os.environ['APPFOLIO_USERNAME'])
-        self.page.locator(ls['password']).fill(os.environ['APPFOLIO_PASSWORD'])
+        self.page.locator(ls['username']).fill(self.login_pair[0])
+        self.page.locator(ls['password']).fill(self.login_pair[1])
         self.page.locator(ls['login']).click()
         self.page.wait_for_function('([a,b]) => !!document.querySelector(a)?.offsetParent || !!document.querySelector(b)?.offsetParent', arg=[ls['otp'], ls['logged_in']])
         self.trusted()

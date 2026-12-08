@@ -55,7 +55,7 @@ async def life(app):
 
 
 app = FastAPI(lifespan=life, docs_url=None, redoc_url=None)
-app.add_middleware(CORSMiddleware, allow_origins=sorted(DESK_ORIGINS | {"https://1stwesterndashboard.xyz", "https://www.1stwesterndashboard.xyz"}), allow_methods=["GET", "POST"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=sorted(DESK_ORIGINS | {"https://1stwesterndashboard.xyz", "https://www.1stwesterndashboard.xyz"}), allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["*"])
 
 
 @app.get("/health")

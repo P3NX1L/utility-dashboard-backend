@@ -13,6 +13,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 import renewal
 from renewal import RenewalOtp, RenewalProcessor, SupabaseSource, resolve_snapshot
+from renewal_credentials import saved_login
+from fastapi import Request
 from renewal_browser import RenewalBrowser, renewal_configured
 
 PREFIX = '/v1/appfolio-renewals'
@@ -59,18 +61,18 @@ async def supabase_staff(authorization: str = Header(default='')):
 
 
 def mount_renewals(app, *, config, staff=supabase_staff, ledger=None, source=None, browser_factory=None, enabled=None, otp_ttl=300):
-    creds = bool(os.environ.get('APPFOLIO_USERNAME')) and bool(os.environ.get('APPFOLIO_PASSWORD'))
     if enabled is None:
-        enabled = config.get('renewalSendEnabled') is True and renewal_configured(config) and creds and bool(os.environ.get('SUPABASE_SERVICE_ROLE_KEY'))
+        enabled = config.get('renewalSendEnabled') is True and renewal_configured(config) and bool(os.environ.get('SUPABASE_SERVICE_ROLE_KEY'))
     if ledger is None and enabled:
         from renewal_supabase import SupabaseRenewalStore
         ledger = SupabaseRenewalStore.from_env()
     source = source or SupabaseSource(os.environ.get('SUPABASE_URL'), os.environ.get('SUPABASE_PUBLISHABLE_KEY'))
-    factory = browser_factory or (lambda: RenewalBrowser(config))
+
     otp = RenewalOtp(ledger, ttl=otp_ttl) if ledger else None
     lock, alive, cancels = threading.Lock(), {}, {}
 
-    def execute(rid, owner):
+    def execute(rid, owner, login):
+        factory = browser_factory or (lambda: RenewalBrowser(config, login))
         ev = cancels[rid]
         try:
             # The with-block inside once() opens Playwright once and closes it on success, failure, OTP timeout or cancel.
@@ -87,12 +89,12 @@ def mount_renewals(app, *, config, staff=supabase_staff, ledger=None, source=Non
             with lock:
                 alive.pop(rid, None); cancels.pop(rid, None)
 
-    def launch(rid, owner):
+    def launch(rid, owner, login=None):
         with lock:
             if rid in alive or alive:  # one browser at a time
                 return
             cancels[rid] = threading.Event()
-            alive[rid] = t = threading.Thread(target=execute, args=(rid, owner), daemon=True, name='appfolio-renewal-run')
+            alive[rid] = t = threading.Thread(target=execute, args=(rid, owner, login), daemon=True, name='appfolio-renewal-run')
         t.start()
 
     def ready():
@@ -104,15 +106,42 @@ def mount_renewals(app, *, config, staff=supabase_staff, ledger=None, source=Non
 
     router = APIRouter(prefix=PREFIX)
 
+    @router.get('/credentials')
+    def credential_status(response: Response, who=Depends(staff)):
+        response.headers['Cache-Control'] = 'no-store'
+        login = saved_login(who)
+        return {'configured': bool(login), 'username': login[0] if login else None}
+
+    @router.put('/credentials')
+    async def save_login(request: Request, response: Response, who=Depends(staff)):
+        from starlette.concurrency import run_in_threadpool
+        try:
+            data = await request.json()
+            name, secret = data['username'].strip(), data['password']
+            if not name or len(name)>320 or not isinstance(secret,str) or not 1<=len(secret)<=4096: raise ValueError()
+        except (TypeError, KeyError, ValueError, AttributeError):
+            raise HTTPException(400,'Enter your AppFolio username and password.') from None
+        await run_in_threadpool(saved_login,who,'PUT',name,secret)
+        response.headers['Cache-Control'] = 'no-store'
+        return {'configured': True,'username': name}
+
+    @router.delete('/credentials')
+    def remove_login(who=Depends(staff)):
+        saved_login(who,'DELETE')
+        return Response(status_code=204)
+
     @router.post('/runs')
     def start(r: Start, who=Depends(staff)):
         owner, bearer = who
         ready()
+        login = None if browser_factory else saved_login(who)
+        if not browser_factory and not login:
+            raise HTTPException(409, "Save your AppFolio login in Settings → AppFolio first.")
         snapshot, digest, blobs = resolve_snapshot(source, bearer, r.reportId, [p.model_dump() for p in r.items])
         rid = ledger.create(owner, r.requestId, snapshot, digest, blobs)
         run = ledger.run(rid, owner)
         if run['status'] == 'queued':
-            launch(rid, owner)
+            launch(rid, owner, login)
         return ledger.run(rid, owner)
 
     @router.get('/runs')
