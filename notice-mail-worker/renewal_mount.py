@@ -37,7 +37,7 @@ class Code(_P):
     code: str = Field(min_length=4, max_length=8)
 
 
-async def supabase_staff(authorization: str = Header(default='')):
+async def supabase_staff(request: Request, authorization: str = Header(default='')):
     """Verifies the dashboard session and membership in appfolio_email_staff (read with the caller's own RLS)."""
     url, key = os.environ.get('SUPABASE_URL', '').rstrip('/'), os.environ.get('SUPABASE_PUBLISHABLE_KEY', '')
     if not authorization.startswith('Bearer ') or not url or not key:
@@ -51,6 +51,10 @@ async def supabase_staff(authorization: str = Header(default='')):
                 membership = await c.get(url + '/rest/v1/appfolio_email_staff', params={'select': 'user_id', 'user_id': 'eq.' + uid}, headers={'Authorization': authorization, 'apikey': key})
                 membership.raise_for_status()
                 staff = membership.json() == [{'user_id': uid}]
+                if staff:
+                    pages = ['/appfolio-emails', '/settings'] if request.url.path.endswith('/credentials') else ['/appfolio-emails']
+                    permit = await c.post(url + '/rest/v1/rpc/dashboard_has_any_page', json={'p_pages': pages}, headers={'Authorization': authorization, 'apikey': key})
+                    staff = permit.status_code == 200 and permit.json() is True
     except Exception:
         raise HTTPException(401, 'Session could not be verified.') from None
     if not uid:

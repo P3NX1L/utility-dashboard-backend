@@ -76,6 +76,11 @@ async def staff(request):
                              params={"select": "user_id", "user_id": "eq." + uid})
         if r.status_code != 200 or not r.json():
             raise HTTPException(403, "Notice Desk staff access required.")
+        # Access Notice sending must be permitted even if the user can open 5-Day Notice.
+        permitted = await client.post(SB + "/rest/v1/rpc/dashboard_has_any_page", headers=headers,
+                                      json={"p_pages": ["/access", "/access/exports"]})
+        if permitted.status_code != 200 or permitted.json() is not True:
+            raise HTTPException(403, "Access Notice permission required.")
     return uid
 
 
