@@ -58,6 +58,41 @@ app = FastAPI(lifespan=life, docs_url=None, redoc_url=None)
 app.add_middleware(CORSMiddleware, allow_origins=sorted(DESK_ORIGINS | {"https://1stwesterndashboard.xyz", "https://www.1stwesterndashboard.xyz"}), allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["*"])
 
 
+
+# Staff intake can be used independently from AppFolio automation. Fail closed
+# until the exact property record and photo upload controls are verified.
+async def property_photo_staff(request: Request):
+    token = request.headers.get("authorization", "")
+    if not token.lower().startswith("bearer "):
+        raise HTTPException(401, "Sign in to the dashboard.")
+    headers = {"apikey": KEY, "Authorization": token}
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            user = await client.get(SB + "/auth/v1/user", headers=headers)
+            if user.status_code != 200:
+                raise HTTPException(401, "Sign in to the dashboard.")
+            if user.json().get("is_anonymous"):
+                raise HTTPException(403, "Staff access required.")
+            permission = await client.post(SB + "/rest/v1/rpc/can_manage_property_photos",
+                                           headers=headers, json={})
+            if permission.status_code != 200 or permission.json() is not True:
+                raise HTTPException(403, "Property Photos permission required.")
+    except httpx.HTTPError:
+        raise HTTPException(503, "Could not verify Property Photos access.") from None
+
+PROPERTY_PHOTO_DISABLED = "AppFolio property photo upload controls have not been verified. Your photos and property assignments remain saved in the dashboard."
+
+@app.get("/v1/property-photos/capabilities")
+async def property_photo_capabilities(request: Request):
+    await property_photo_staff(request)
+    return {"enabled": False, "reason": PROPERTY_PHOTO_DISABLED}
+
+@app.post("/v1/property-photos/runs")
+async def property_photo_start(request: Request):
+    await property_photo_staff(request)
+    raise HTTPException(409, PROPERTY_PHOTO_DISABLED)
+
+
 @app.get("/health")
 def health():
     return {"ready": True}
